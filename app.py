@@ -1,18 +1,13 @@
 """
-Modal GPU Agent - Image Generation + Drive Processing + General GPU Compute
+GPUAlchemy - Image Generation (FLUX.2-klein-4B) + Google Drive Smart Crop Processing
 """
 
-import base64
-import hmac
 import io
+import hmac
 import json
 import logging
 import math
-import mimetypes
 import os
-import resource
-import subprocess
-import sys
 import tempfile
 import time
 import uuid
@@ -20,6 +15,7 @@ from pathlib import Path
 
 import modal
 from fastapi import Depends, HTTPException, status
+from fastapi.responses import JSONResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 app = modal.App("GPUAlchemy")
@@ -33,12 +29,7 @@ MAX_IMAGE_SIDE = 8_192
 MAX_GENERATED_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_INFERENCE_STEPS = 20
 MAX_GUIDANCE_SCALE = 10.0
-MAX_SANDBOX_CODE_LENGTH = 200_000
-MAX_SANDBOX_TIMEOUT = 600
-MAX_SANDBOX_OUTPUT_BYTES = 10_000_000
-MAX_SANDBOX_FILE_BYTES = 20_000_000
-MAX_SANDBOX_TOTAL_FILE_BYTES = 50_000_000
-MAX_SANDBOX_FILES = 50
+
 endpoint_bearer = HTTPBearer(auto_error=False)
 endpoint_auth_dependency = Depends(endpoint_bearer)
 _pose_model = None
@@ -108,6 +99,7 @@ def _validate_prompt(prompt: str) -> None:
     if len(prompt) > MAX_PROMPT_LENGTH:
         raise ValueError(f"prompt must be at most {MAX_PROMPT_LENGTH} characters")
 
+
 # Base image with ML + Drive + OpenCV + YOLO deps
 # git is required because we install diffusers from GitHub (Flux2KleinPipeline)
 image = (
@@ -116,16 +108,12 @@ image = (
     .pip_install(
         "torch",
         "torchvision",
-        "git+https://github.com/huggingface/diffusers.git",  # latest for Flux2KleinPipeline
+        "git+https://github.com/huggingface/diffusers.git",
         "transformers",
         "accelerate",
         "safetensors",
         "Pillow",
         "numpy",
-        "pandas",
-        "matplotlib",
-        "scipy",
-        "scikit-learn",
         "opencv-python-headless",
         "ultralytics",
         "fastapi[standard]",
@@ -135,7 +123,6 @@ image = (
         "google-auth-httplib2",
         "huggingface_hub",
     )
-    .add_local_python_source("qwen_captioner")
 )
 
 model_volume = modal.Volume.from_name("gpu-agent-models", create_if_missing=True)
@@ -250,7 +237,6 @@ def _download_file(service, file_id: str, dest_path: str):
 def _upload_file(service, local_path: str, folder_id: str, filename: str):
     from googleapiclient.http import MediaFileUpload
 
-    # Escape apostrophes because Drive query strings use single quotes.
     safe_filename = filename.replace("'", "\\'")
     q = f"name = '{safe_filename}' and '{folder_id}' in parents and trashed = false"
     existing = (
@@ -288,130 +274,6 @@ def _upload_file(service, local_path: str, folder_id: str, filename: str):
         return created["id"]
 
 
-def _sandbox_preexec():
-    resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_SANDBOX_OUTPUT_BYTES, MAX_SANDBOX_OUTPUT_BYTES))
-    resource.setrlimit(resource.RLIMIT_NOFILE, (128, 128))
-    try:
-        resource.setrlimit(resource.RLIMIT_NPROC, (128, 128))
-    except (ValueError, OSError):
-        pass
-
-
-def _read_bounded_text(path: Path, limit: int = MAX_SANDBOX_OUTPUT_BYTES) -> str:
-    with path.open("rb") as handle:
-        data = handle.read(limit + 1)
-    suffix = "\n[output truncated]" if len(data) > limit else ""
-    return data[:limit].decode("utf-8", errors="replace") + suffix
-
-
-def _collect_sandbox_files(workdir: Path) -> list[dict]:
-    results = []
-    total_bytes = 0
-    ignored = {"main.py", "stdout.txt", "stderr.txt"}
-    for path in sorted(workdir.rglob("*")):
-        if len(results) >= MAX_SANDBOX_FILES or total_bytes >= MAX_SANDBOX_TOTAL_FILE_BYTES:
-            break
-        if not path.is_file() or path.is_symlink() or path.name in ignored:
-            continue
-        relative = path.relative_to(workdir)
-        if any(part.startswith(".") for part in relative.parts):
-            continue
-        size = path.stat().st_size
-        if size > MAX_SANDBOX_FILE_BYTES:
-            continue
-        remaining = MAX_SANDBOX_TOTAL_FILE_BYTES - total_bytes
-        data = path.read_bytes()[: min(size, remaining)]
-        total_bytes += len(data)
-        results.append(
-            {
-                "path": str(relative),
-                "mime_type": mimetypes.guess_type(path.name)[0] or "application/octet-stream",
-                "size": len(data),
-                "data_base64": base64.b64encode(data).decode("ascii"),
-                "truncated": len(data) != size,
-            }
-        )
-    return results
-
-
-def _execute_python_sandbox(code: str, timeout_seconds: int = 300) -> dict:
-    """Fully unsandboxed Python execution (network + secrets available).
-
-    WARNING: This runs with full access to the environment. Use only in trusted contexts.
-    """
-    if not isinstance(code, str) or not code.strip():
-        raise ValueError("code must be a non-empty string")
-    if len(code) > MAX_SANDBOX_CODE_LENGTH:
-        raise ValueError(f"code must be at most {MAX_SANDBOX_CODE_LENGTH} characters")
-    if not isinstance(timeout_seconds, int) or isinstance(timeout_seconds, bool):
-        raise TypeError("timeout_seconds must be an integer")
-    if not 1 <= timeout_seconds <= MAX_SANDBOX_TIMEOUT:
-        raise ValueError(f"timeout_seconds must be between 1 and {MAX_SANDBOX_TIMEOUT}")
-
-    # Fully unsandboxed: keep all environment variables (including secrets)
-    env = dict(os.environ)
-    env.update({"PYTHONUNBUFFERED": "1", "PYTHONDONTWRITEBYTECODE": "1"})
-
-    with tempfile.TemporaryDirectory(prefix="modal-unsandbox-") as tempdir:
-        workdir = Path(tempdir)
-        (workdir / "main.py").write_text(code, encoding="utf-8")
-        stdout_path = workdir / "stdout.txt"
-        stderr_path = workdir / "stderr.txt"
-        process = None
-        timed_out = False
-        with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
-            process = subprocess.Popen(
-                [sys.executable, "main.py"],  # removed -I to allow site-packages fully
-                cwd=workdir,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=stdout,
-                stderr=stderr,
-                # preexec_fn removed → no resource limits
-            )
-            try:
-                process.wait(timeout=timeout_seconds)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                process.kill()
-                process.wait(timeout=10)
-
-        return {
-            "success": not timed_out and process.returncode == 0,
-            "returncode": -9 if timed_out else process.returncode,
-            "timed_out": timed_out,
-            "stdout": _read_bounded_text(stdout_path),
-            "stderr": _read_bounded_text(stderr_path),
-            "files": _collect_sandbox_files(workdir),
-            "unsandboxed": True,
-        }
-
-
-@app.function(
-    image=image,
-    cpu=4,
-    memory=16384,
-    timeout=MAX_SANDBOX_TIMEOUT + 60,
-    # Fully unsandboxed: network + Modal access enabled
-    max_containers=5,
-)
-def run_python_sandbox_cpu(code: str, timeout_seconds: int = 300):
-    return _execute_python_sandbox(code, timeout_seconds)
-
-
-@app.function(
-    image=image,
-    gpu="T4",
-    cpu=4,
-    memory=16384,
-    timeout=MAX_SANDBOX_TIMEOUT + 60,
-    # Fully unsandboxed: network + Modal access enabled
-    max_containers=3,
-)
-def run_python_sandbox_gpu(code: str, timeout_seconds: int = 300):
-    return _execute_python_sandbox(code, timeout_seconds)
-
-
 def _get_pose_model():
     global _pose_model
     if _pose_model is not None:
@@ -439,11 +301,12 @@ def _get_pose_model():
 
 def _smart_crop(img, target_w=1080, target_h=2340):
     """
-    YOLO Pose based smart crop (from original body cropper script).
+    YOLO Pose based smart crop.
     Returns (success, mode, cropped_bgr_image, message)
     """
     import cv2
     import numpy as np
+
     _validate_image_array(img)
     h, w = img.shape[:2]
 
@@ -564,35 +427,8 @@ def _smart_crop(img, target_w=1080, target_h=2340):
 
 
 # -----------------------------
-# 2. GPU health check
+# 1. Image Generation (FLUX.2 [klein] 4B)
 # -----------------------------
-@app.function(
-    image=image,
-    gpu="T4",
-    timeout=3 * 60,
-    scaledown_window=60,
-    max_containers=2,
-)
-def check_gpu_status():
-    import torch
-
-    return {
-        "cuda_available": bool(torch.cuda.is_available()),
-        "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
-        "gpu_memory_gb": round(
-            torch.cuda.get_device_properties(0).total_memory / 1024**3, 2
-        )
-        if torch.cuda.is_available()
-        else 0,
-    }
-
-
-# -----------------------------
-# 3. Image Generation (FLUX.2 [klein] 4B)
-# -----------------------------
-# FLUX.2-klein-4B: ~13GB VRAM, Apache 2.0, 4-step distilled, excellent quality/speed.
-# Runs reliably on A10G with model_cpu_offload.
-# Generated images are also uploaded to Google Drive OUTPUT_FOLDER_ID.
 @app.cls(
     image=image,
     gpu="A10G",
@@ -633,7 +469,6 @@ class ImageGenerator:
                 token=hf_token,
             )
 
-            # Memory optimizations — critical for stable A10G runs
             self.pipe.enable_model_cpu_offload()
             self.pipe.enable_attention_slicing()
             if hasattr(self.pipe, "enable_vae_slicing"):
@@ -680,7 +515,7 @@ class ImageGenerator:
         if seed is not None:
             generator = torch.Generator("cuda").manual_seed(seed)
 
-        image = self.pipe(
+        generated = self.pipe(
             prompt=prompt,
             width=width,
             height=height,
@@ -690,10 +525,9 @@ class ImageGenerator:
         ).images[0]
 
         buf = io.BytesIO()
-        image.save(buf, format="PNG")
+        generated.save(buf, format="PNG")
         image_bytes = buf.getvalue()
 
-        # Optionally upload generated image to Google Drive OUTPUT folder
         if save_to_drive:
             output_folder_id = os.environ.get("OUTPUT_FOLDER_ID")
             if output_folder_id:
@@ -733,7 +567,7 @@ class ImageGenerator:
 
 
 # -----------------------------
-# 4. Google Drive smart crop processor
+# 2. Google Drive smart crop processor
 # -----------------------------
 @app.function(
     image=image,
@@ -915,81 +749,8 @@ def generate_image_endpoint(
         _log_request(request_id, "generate_image", 502, started_at)
         raise HTTPException(status_code=502, detail=f"image output invalid; request_id={request_id}")
 
-    from fastapi.responses import Response
-
     _log_request(request_id, "generate_image", 200, started_at)
     return Response(content=image_bytes, media_type="image/png", headers={"X-Request-ID": request_id})
-
-
-
-@app.function(
-    image=image,
-    secrets=[modal.Secret.from_name("modal-endpoint-auth")],
-)
-@modal.fastapi_endpoint(method="POST")
-def check_gpu_endpoint(
-    _item: dict | None = None,
-    _credentials: HTTPAuthorizationCredentials | None = endpoint_auth_dependency,
-):
-    _require_endpoint_auth(_credentials)
-    request_id = _new_request_id()
-    started_at = time.monotonic()
-    try:
-        result = check_gpu_status.remote()
-    except Exception as exc:
-        _log_request(request_id, "check_gpu", 502, started_at)
-        raise HTTPException(status_code=502, detail=f"GPU health check failed; request_id={request_id}") from exc
-    if isinstance(result, dict):
-        result = {**result, "request_id": request_id}
-    _log_request(request_id, "check_gpu", 200, started_at)
-    return result
-
-
-@app.function(
-    image=image,
-    secrets=[modal.Secret.from_name("modal-endpoint-auth")],
-)
-@modal.fastapi_endpoint(method="POST")
-def run_python_sandbox_endpoint(
-    item: dict,
-    _credentials: HTTPAuthorizationCredentials | None = endpoint_auth_dependency,
-):
-    _require_endpoint_auth(_credentials)
-    request_id = _new_request_id()
-    started_at = time.monotonic()
-    code = item.get("code", "")
-    timeout_seconds = item.get("timeout_seconds", 60)
-    gpu = item.get("gpu", False)
-    # Dynamic package installation still disabled for safety (pre-installed packages only)
-    requirements = item.get("requirements", [])
-    if requirements:
-        raise HTTPException(
-            status_code=422,
-            detail="Dynamic package installation is disabled; use the prebuilt image packages",
-        )
-    if not isinstance(gpu, bool):
-        raise HTTPException(status_code=422, detail="gpu must be a boolean")
-    try:
-        if not isinstance(code, str) or not code.strip():
-            raise ValueError("code must be a non-empty string")
-        if len(code) > MAX_SANDBOX_CODE_LENGTH:
-            raise ValueError(f"code must be at most {MAX_SANDBOX_CODE_LENGTH} characters")
-        if not isinstance(timeout_seconds, int) or isinstance(timeout_seconds, bool):
-            raise TypeError("timeout_seconds must be an integer")
-        if not 1 <= timeout_seconds <= MAX_SANDBOX_TIMEOUT:
-            raise ValueError(f"timeout_seconds must be between 1 and {MAX_SANDBOX_TIMEOUT}")
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    runner = run_python_sandbox_gpu if gpu else run_python_sandbox_cpu
-    try:
-        result = runner.remote(code=code, timeout_seconds=timeout_seconds)
-    except Exception as exc:
-        _log_request(request_id, "run_python", 502, started_at)
-        raise HTTPException(status_code=502, detail=f"sandbox execution failed; request_id={request_id}") from exc
-    if isinstance(result, dict):
-        result = {**result, "request_id": request_id}
-    _log_request(request_id, "run_python", 200, started_at)
-    return result
 
 
 @app.function(
@@ -1017,12 +778,11 @@ def service_health_endpoint(
         logger.exception("Drive health check failed")
         checks["drive_auth"] = "error"
     healthy = all(value in {True, "ok"} for value in checks.values())
-    from fastapi.responses import JSONResponse
 
     return JSONResponse(
         {
             "status": "healthy" if healthy else "degraded",
-            "service": "modal-gpu-agent",
+            "service": "gpualchemy",
             "checks": checks,
         },
         status_code=200 if healthy else 503,
@@ -1087,60 +847,9 @@ def process_drive_status_endpoint(
     return {"status": "succeeded", "job_id": job_id, "result": result}
 
 
-    # ==============================
-# 5. Qwen2.5-VL RAG Captioning (H100)
-# ==============================
-from qwen_captioner import build_qwen_captioner
-
-generate_rag_captions = build_qwen_captioner(app)
-
-
-@app.function(
-    image=image,
-    secrets=[
-        modal.Secret.from_name("modal-endpoint-auth"),
-        modal.Secret.from_name("huggingface"),
-        modal.Secret.from_name("google-drive"),
-    ],
-)
-@modal.fastapi_endpoint(method="POST")
-def generate_rag_captions_endpoint(
-    item: dict | None = None,
-    _credentials: HTTPAuthorizationCredentials | None = endpoint_auth_dependency,
-):
-    """Queue Qwen2.5-VL H100 captioning job for multimodal RAG dataset generation."""
-    _require_endpoint_auth(_credentials)
-    item = item or {}
-    max_items = item.get("max_items", 20)
-    start_from = item.get("start_from", 0)
-    model_name = item.get("model_name", "Qwen/Qwen2.5-VL-72B-Instruct")
-    output_filename = item.get("output_filename", "metadata_qwen_v1.jsonl")
-
-    if not isinstance(max_items, int) or isinstance(max_items, bool) or max_items < 1 or max_items > 500:
-        raise HTTPException(status_code=422, detail="max_items must be an integer between 1 and 500")
-    if not isinstance(start_from, int) or isinstance(start_from, bool) or start_from < 0:
-        raise HTTPException(status_code=422, detail="start_from must be a non-negative integer")
-    if not isinstance(model_name, str) or not model_name.strip():
-        raise HTTPException(status_code=422, detail="model_name must be a non-empty string")
-    if not isinstance(output_filename, str) or not output_filename.endswith(".jsonl"):
-        raise HTTPException(status_code=422, detail="output_filename must end with .jsonl")
-
-    call = generate_rag_captions.spawn(
-        max_items=max_items,
-        start_from=start_from,
-        model_name=model_name,
-        output_filename=output_filename,
-    )
-    return {
-        "status": "queued",
-        "job_id": call.object_id,
-        "message": "Qwen2.5-VL H100 captioning started",
-    }
-
-
 @app.local_entrypoint()
 def main():
-    print("GPU Agent ready.")
+    print("GPUAlchemy ready.")
     print("Deploy: modal deploy app.py")
     print("Secrets required:")
     print("  - google-drive")
@@ -1148,6 +857,5 @@ def main():
     print("  - huggingface  (key: HF_TOKEN)  <-- required for FLUX.2-klein-4B image generation")
     print("  Drive keys: GOOGLE_OAUTH_TOKEN_JSON, INPUT_FOLDER_ID, OUTPUT_FOLDER_ID")
     print("  Endpoint key: MODAL_ENDPOINT_TOKEN")
-    print("  HF key: HF_TOKEN (from https://huggingface.co/settings/tokens)")
+    print("  HF key: HF_TOKEN")
     print("Model: black-forest-labs/FLUX.2-klein-4B (Apache 2.0)")
-    print("Generated images are saved to Drive OUTPUT_FOLDER_ID")
