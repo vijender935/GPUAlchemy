@@ -2,9 +2,11 @@
 
 GPU compute on Modal + MCP for Grok:
 
-- Image generation (Flux Schnell)
-- Arbitrary Python on GPU
+- Image generation (Flux / diffusers stack)
+- Arbitrary Python on GPU (sandboxed runner)
 - **Google Drive smart crop** (YOLO Pose) – AI_Input → AI_Output
+
+**Modal app:** `gpu-agent` · **Repo:** `vijender935/GPUAlchemy` · Full map: [DEPLOYMENT.md](DEPLOYMENT.md).
 
 ## One-time setup
 
@@ -29,7 +31,11 @@ Modal → Secrets → create or update **`google-drive`** with:
 
 For the current `AI_Input` and `AI_Output` folders in My Drive, use `GOOGLE_OAUTH_TOKEN_JSON`. The application prefers OAuth user credentials when this key is present, so output files use the user's Drive quota. Keep the JSON only in the Modal secret; never commit it to GitHub. Shared Drive mode remains supported through the service account plus `DRIVE_ID`.
 
-### 3. Deploy
+### 3. Endpoint auth secret
+
+Modal secret **`modal-endpoint-auth`** with key `MODAL_ENDPOINT_TOKEN`. All HTTP endpoints require `Authorization: Bearer <token>`.
+
+### 4. Deploy
 
 Push to `main` → GitHub Actions runs `modal deploy app.py`.
 
@@ -37,25 +43,25 @@ Or manually: `modal deploy app.py`
 
 ## Endpoints (after deploy)
 
-- `...-generate-image-endpoint.modal.run`
-- `...-check-gpu-endpoint.modal.run`
-- `...-run-python-sandbox-endpoint.modal.run`
-- `...-service-health-endpoint.modal.run`
-- `...-process-drive-async-endpoint.modal.run`
-- `...-process-drive-status-endpoint.modal.run`
-- `...-process-drive-endpoint.modal.run`
+Under app **`gpu-agent`** (exact hostnames appear in the Modal dashboard after deploy):
 
-The old unrestricted code endpoint has been replaced by an isolated sandbox endpoint. It runs only preinstalled packages, blocks network access, receives no Drive/OAuth secrets, and enforces a 120-second timeout, bounded output, bounded files, and single-use containers. All Modal endpoints require `Authorization: Bearer <MODAL_ENDPOINT_TOKEN>`. Create a Modal secret named **`modal-endpoint-auth`** containing `MODAL_ENDPOINT_TOKEN`. The MCP gateway must use the same token in its `MODAL_ENDPOINT_TOKEN` environment variable. The authenticated service-health endpoint checks endpoint configuration and Drive OAuth health without exposing secret values.
+- generate-image
+- check-gpu
+- run-python-sandbox
+- service-health
+- process-drive / process-drive-async / process-drive-status
+
+The unrestricted code path was replaced by an isolated sandbox endpoint. Prefer preinstalled packages, bounded timeouts/output, and authenticated access only. The authenticated service-health endpoint checks configuration and Drive OAuth health without exposing secret values.
 
 ## MCP (Render)
 
-See `mcp-server/README.md`. The Render service requires `MCP_GATEWAY_TOKEN`; configure the Manus connector with the same bearer token. The unauthenticated health check is available at `/health`.
+See `mcp-server/README.md`. The Render service requires `MCP_GATEWAY_TOKEN`; configure the connector with the same bearer token. The unauthenticated health check is available at `/health`.
 
 ## Test from Grok
 
 - "Check if GPU is working"
 - "Generate an image of a cyberpunk city"
-- "Run Python: check torch CUDA availability" (sandboxed, preinstalled packages only)
+- "Run Python: check torch CUDA availability"
 - "Start Drive processing and return a job ID"
 - "Check Drive job status: <job ID>"
 - "Process images from Drive" / "Run smart crop on AI_Input"
