@@ -1,0 +1,30 @@
+name: Restore app.py
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  restore:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Restore app.py from last good commit and rename Modal app
+        run: |
+          set -euo pipefail
+          git show b7b6db50381d17bb3f87b995cbae430b5f1e2fa7:app.py > app.py
+          python3 -c "from pathlib import Path; p=Path('app.py'); t=p.read_text(); t=t.replace('modal.App(\"gpu-agent\")','modal.App(\"GPUAlchemy\")'); p.write_text(t); assert 'GPUAlchemy' in t"
+          wc -c app.py
+          head -n 30 app.py
+      - name: Commit and push
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add app.py
+          git commit -m "restore app.py: Modal app name GPUAlchemy (match repo)"
+          git push origin main
