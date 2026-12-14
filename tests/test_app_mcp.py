@@ -94,7 +94,10 @@ def test_async_drive_tool_rejects_invalid_input():
 def test_async_drive_tool_spawns_job(monkeypatch):
     fake_call = MagicMock()
     fake_call.object_id = "fc-test123"
-    monkeypatch.setattr(app.process_drive_images.spawn, "aio", AsyncMock(return_value=fake_call))
+    # Do not touch process_drive_images.spawn — that hydrates Modal and fails in CI.
+    fake_fn = MagicMock()
+    fake_fn.spawn.aio = AsyncMock(return_value=fake_call)
+    monkeypatch.setattr(app, "process_drive_images", fake_fn)
 
     raw = asyncio.run(_invoke_tool(app.start_drive_processing, target_w=1080, target_h=2340))
     payload = json.loads(raw)
