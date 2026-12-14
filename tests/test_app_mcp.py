@@ -12,7 +12,8 @@ from fastmcp.server.middleware.rate_limiting import (
 )
 from starlette.testclient import TestClient
 
-sys.path.insert(0, str(Path(__file__).parents[2]))
+# tests/ is one level below the repo root (was two levels under mcp-server/)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import app
 
 
