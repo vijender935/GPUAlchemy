@@ -33,10 +33,19 @@ MAX_IMAGE_SIDE = 8_192
 MAX_GENERATED_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_INFERENCE_STEPS = 20
 MAX_GUIDANCE_SCALE = 10.0
+# FLUX.2 needs output sides divisible by 16
+GENERATION_SIDE_MULTIPLE = 16
+OUTPUT_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp")
+WEB_TIMEOUT_SECONDS = 15 * 60
 
 endpoint_bearer = HTTPBearer(auto_error=False)
 endpoint_auth_dependency = Depends(endpoint_bearer)
 _pose_model = None
+
+
+def _token_matches(provided: str, expected: str) -> bool:
+    """Constant-time comparison that also tolerates non-ASCII input."""
+    return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
 
 
 def _require_endpoint_auth(
@@ -48,7 +57,7 @@ def _require_endpoint_auth(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Endpoint authentication is not configured",
         )
-    if credentials is None or not hmac.compare_digest(credentials.credentials, expected):
+    if credentials is None or not _token_matches(credentials.credentials, expected):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Unauthorized",
@@ -69,8 +78,10 @@ def _validate_dimensions(
         raise TypeError("width and height must be integers")
     if not (256 <= width <= max_side and 256 <= height <= max_side):
         raise ValueError(f"width and height must be between 256 and {max_side}")
-    if require_multiple and (width % 8 or height % 8):
-        raise ValueError("width and height must be multiples of 8")
+    if require_multiple and (
+        width % GENERATION_SIDE_MULTIPLE or height % GENERATION_SIDE_MULTIPLE
+    ):
+        raise ValueError(f"width and height must be multiples of {GENERATION_SIDE_MULTIPLE}")
     if width * height > 16_000_000:
         raise ValueError("requested image is too large")
 
@@ -105,14 +116,13 @@ def _validate_prompt(prompt: str) -> None:
 
 
 # Base image with ML + Drive + OpenCV + YOLO + FastMCP deps
-# git is required because we install diffusers from GitHub (Flux2KleinPipeline)
 image = (
     modal.Image.debian_slim(python_version="3.11")
-    .apt_install("libgl1", "libglib2.0-0", "git")
+    .apt_install("libgl1", "libglib2.0-0")
     .pip_install(
         "torch",
         "torchvision",
-        "git+https://github.com/huggingface/diffusers.git",
+        "diffusers==0.42.1",
         "transformers",
         "accelerate",
         "safetensors",
@@ -177,14 +187,25 @@ def _shared_drive_params():
 def _list_images(service, folder_id: str, file_id: str | None = None):
     """List image files in a Drive folder, optionally selecting one file."""
     if file_id:
-        q = f"id = '{file_id}' and trashed = false and mimeType contains 'image/'"
-    else:
-        q = (
-            f"'{folder_id}' in parents and trashed = false and "
-            "(mimeType contains 'image/' or "
-            "name contains '.jpg' or name contains '.jpeg' or "
-            "name contains '.png' or name contains '.webp')"
+        # files.list cannot query by id, so fetch the file and check it is in the input folder
+        meta = (
+            service.files()
+            .get(
+                fileId=file_id,
+                fields="id, name, mimeType, size, parents, trashed",
+                supportsAllDrives=True,
+            )
+            .execute()
         )
+        if (
+            meta.get("trashed")
+            or folder_id not in meta.get("parents", [])
+            or not meta.get("mimeType", "").startswith("image/")
+        ):
+            return []
+        return [meta]
+
+    q = f"'{folder_id}' in parents and trashed = false and mimeType contains 'image/'"
     files = []
     page_token = None
     while True:
@@ -225,6 +246,16 @@ def _list_output_names(service, folder_id: str) -> set[str]:
             return names
 
 
+def _output_name(name: str, file_id: str, target_w: int, target_h: int) -> str:
+    """Build an output name that is unique per source file and target size."""
+    suffix = Path(name).suffix
+    if suffix.lower() in OUTPUT_EXTENSIONS:
+        stem, ext = name[: -len(suffix)], suffix.lower()
+    else:
+        stem, ext = name, ".jpg"
+    return f"{stem}_{file_id}_{target_w}x{target_h}{ext}"
+
+
 def _download_file(service, file_id: str, dest_path: str):
     from googleapiclient.http import MediaIoBaseDownload
 
@@ -242,7 +273,7 @@ def _download_file(service, file_id: str, dest_path: str):
 def _upload_file(service, local_path: str, folder_id: str, filename: str):
     from googleapiclient.http import MediaFileUpload
 
-    safe_filename = filename.replace("'", "\\'")
+    safe_filename = filename.replace("\\", "\\\\").replace("'", "\\'")
     q = f"name = '{safe_filename}' and '{folder_id}' in parents and trashed = false"
     existing = (
         service.files()
@@ -335,46 +366,25 @@ def _smart_crop(img, target_w=1080, target_h=2340):
         else np.zeros(17)
     )
 
-    if len(kpts) < 13:
+    if len(kpts) < 17:
         return False, None, None, "Insufficient keypoints"
 
+    # Only trust keypoints the model is reasonably confident about
+    visible = confs > 0.5
+    hip_ys = [kpts[i][1] for i in (11, 12) if visible[i]]
+    shoulder_xs = [kpts[i][0] for i in (5, 6) if visible[i]]
+
+    face_y = int(kpts[0][1]) if visible[0] else h // 6
+    midriff_y = int(sum(hip_ys) / len(hip_ys)) if hip_ys else h // 2
+    center_x = int(sum(shoulder_xs) / len(shoulder_xs)) if shoulder_xs else w // 2
+
     mode = "closeup"
-    knees_visible = confs[13] > 0.5 or confs[14] > 0.5
-    ankles_visible = confs[15] > 0.5 or confs[16] > 0.5
-
-    if knees_visible or ankles_visible:
+    if any(visible[i] for i in (13, 14, 15, 16)):
         mode = "portrait"
-    else:
-        hips_visible = confs[11] > 0.5 or confs[12] > 0.5
-        if hips_visible and confs[0] > 0.5:
-            face_y_real = kpts[0][1]
-            l_hip_y = kpts[11][1]
-            r_hip_y = kpts[12][1]
-            midriff_y_real = (
-                (l_hip_y + r_hip_y) / 2
-                if confs[11] > 0.5 and confs[12] > 0.5
-                else max(l_hip_y, r_hip_y)
-            )
-            body_ratio = h / (midriff_y_real - face_y_real + 1)
-            if body_ratio >= 3.0:
-                mode = "portrait"
-
-    face_y = int(kpts[0][1]) if kpts[0][1] > 0 else h // 6
-    l_shoulder_x = kpts[5][0]
-    r_shoulder_x = kpts[6][0]
-    l_hip_y = kpts[11][1]
-    r_hip_y = kpts[12][1]
-
-    midriff_y = (
-        int((l_hip_y + r_hip_y) / 2)
-        if l_hip_y > 0 and r_hip_y > 0
-        else h // 2
-    )
-    center_x = (
-        int((l_shoulder_x + r_shoulder_x) / 2)
-        if l_shoulder_x > 0 and r_shoulder_x > 0
-        else w // 2
-    )
+    elif hip_ys and visible[0]:
+        body_ratio = h / max(midriff_y - face_y + 1, 1)
+        if body_ratio >= 3.0:
+            mode = "portrait"
 
     desired_ratio = target_w / target_h
     body_segment_height = midriff_y - face_y
@@ -481,8 +491,6 @@ class ImageGenerator:
             if hasattr(self.pipe, "enable_vae_tiling"):
                 self.pipe.enable_vae_tiling()
 
-            if self.pipe is None:
-                raise RuntimeError("Flux2KleinPipeline loaded as None")
             logger.info("ImageGenerator: FLUX.2 [klein] 4B loaded successfully on A10G")
         except Exception as exc:
             logger.exception("ImageGenerator: failed to load FLUX.2-klein-4B model")
@@ -636,6 +644,13 @@ def process_drive_images(
         for fmeta in files:
             name = fmeta["name"]
             fid = fmeta["id"]
+            out_name = _output_name(name, fid, target_w, target_h)
+
+            if out_name in existing_outputs:
+                details.append({"file": name, "ok": True, "skipped": True, "msg": "Output already exists"})
+                skipped_count += 1
+                continue
+
             try:
                 file_size = int(fmeta.get("size") or 0)
             except (TypeError, ValueError):
@@ -644,12 +659,7 @@ def process_drive_images(
                 details.append({"file": name, "ok": False, "msg": "Image exceeds size limit"})
                 failed_count += 1
                 continue
-            local_in = os.path.join(tmpdir, f"in_{fid}{Path(name).suffix.lower()}")
-
-            if name in existing_outputs:
-                details.append({"file": name, "ok": True, "skipped": True, "msg": "Output already exists"})
-                skipped_count += 1
-                continue
+            local_in = os.path.join(tmpdir, f"in_{fid}")
 
             try:
                 _download_file(service, fid, local_in)
@@ -666,19 +676,15 @@ def process_drive_images(
                     failed_count += 1
                     continue
 
-                out_name = name
-                if not out_name.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
-                    out_name = out_name + ".jpg"
-                local_out = os.path.join(tmpdir, f"out_{fid}{Path(out_name).suffix.lower()}")
-
                 ext = Path(out_name).suffix.lower()
+                local_out = os.path.join(tmpdir, f"out_{fid}{ext}")
                 if ext in (".jpg", ".jpeg"):
                     cv2.imwrite(local_out, cropped, [cv2.IMWRITE_JPEG_QUALITY, 95])
                 else:
                     cv2.imwrite(local_out, cropped)
 
                 _upload_file(service, local_out, output_folder_id, out_name)
-                details.append({"file": name, "ok": True, "msg": msg, "mode": mode})
+                details.append({"file": name, "output": out_name, "ok": True, "msg": msg, "mode": mode})
                 success_count += 1
 
             except Exception:
@@ -696,12 +702,22 @@ def process_drive_images(
     }
 
 
+def _job_missing_errors() -> tuple:
+    """Modal errors that mean the job id is unknown or its result has expired."""
+    return (
+        modal.exception.NotFoundError,
+        modal.exception.InvalidError,
+        modal.exception.OutputExpiredError,
+    )
+
+
 # -----------------------------
 # 3. Direct REST Web Endpoints
 # -----------------------------
 @app.function(
     image=image,
     secrets=[modal.Secret.from_name("modal-endpoint-auth")],
+    timeout=WEB_TIMEOUT_SECONDS,
 )
 @modal.fastapi_endpoint(method="POST")
 def generate_image_endpoint(
@@ -846,9 +862,11 @@ def process_drive_status_endpoint(
         result = call.get(timeout=0)
     except TimeoutError:
         return {"status": "running", "job_id": job_id}
-    except Exception as exc:
-        logger.exception("Drive job lookup failed for %s", job_id)
+    except _job_missing_errors() as exc:
         raise HTTPException(status_code=404, detail="job not found") from exc
+    except Exception:
+        logger.exception("Drive job failed: %s", job_id)
+        return {"status": "failed", "job_id": job_id}
     return {"status": "succeeded", "job_id": job_id, "result": result}
 
 
@@ -874,7 +892,7 @@ async def generate_image(
     guidance_scale: float = 1.0,
     seed: int | None = None,
 ) -> MCPImage | str:
-    """Generate an image using FLUX.2-klein-4B on Modal A10G GPU."""
+    """Generate an image using FLUX.2-klein-4B on Modal A10G GPU. Width/height: multiples of 16."""
     try:
         _validate_prompt(prompt)
         _validate_dimensions(width, height, max_side=2048)
@@ -948,18 +966,21 @@ async def get_drive_processing_status(job_id: str) -> str:
     """Check the status or result of a queued Google Drive batch processing job."""
     if not isinstance(job_id, str) or not job_id.strip() or len(job_id) > 200:
         return "Error: job_id is invalid"
+    job_id = job_id.strip()
     try:
-        call = modal.FunctionCall.from_id(job_id.strip())
+        call = modal.FunctionCall.from_id(job_id)
         result = await call.get.aio(timeout=0)
         return json.dumps(
-            {"status": "succeeded", "job_id": job_id.strip(), "result": result},
+            {"status": "succeeded", "job_id": job_id, "result": result},
             indent=2,
         )
     except TimeoutError:
-        return json.dumps({"status": "running", "job_id": job_id.strip()}, indent=2)
-    except Exception as exc:
-        logger.exception("MCP get_drive_processing_status failed for %s", job_id)
-        return f"Error checking job status: {exc}"
+        return json.dumps({"status": "running", "job_id": job_id}, indent=2)
+    except _job_missing_errors():
+        return json.dumps({"status": "not_found", "job_id": job_id}, indent=2)
+    except Exception:
+        logger.exception("Drive job failed: %s", job_id)
+        return json.dumps({"status": "failed", "job_id": job_id}, indent=2)
 
 
 class _MCPPathTokenMiddleware(BaseHTTPMiddleware):
@@ -967,13 +988,7 @@ class _MCPPathTokenMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next):
         if request.url.path == "/health":
-            return JSONResponse(
-                {
-                    "status": "healthy",
-                    "service": "gpualchemy-mcp",
-                    "mcp_path_token_configured": bool(os.getenv("MCP_PATH_TOKEN")),
-                }
-            )
+            return JSONResponse({"status": "healthy", "service": "gpualchemy-mcp"})
 
         expected = os.getenv("MCP_PATH_TOKEN")
         if not expected:
@@ -982,24 +997,24 @@ class _MCPPathTokenMiddleware(BaseHTTPMiddleware):
                 status_code=503,
             )
 
-        prefix = f"/mcp/{expected}"
-        if request.url.path == prefix or request.url.path.startswith(f"{prefix}/"):
-            suffix = request.url.path[len(prefix) :] or "/"
-            request.scope["path"] = f"/mcp{suffix}" if suffix != "/" else "/mcp"
-            request.scope["raw_path"] = request.scope["path"].encode("utf-8")
-            return await call_next(request)
+        path = request.url.path
+        if path.startswith("/mcp/"):
+            token, _, rest = path[len("/mcp/") :].partition("/")
+            if _token_matches(token, expected):
+                request.scope["path"] = f"/mcp/{rest}" if rest else "/mcp"
+                request.scope["raw_path"] = request.scope["path"].encode("utf-8")
+                return await call_next(request)
 
         auth_header = request.headers.get("authorization", "")
-        if auth_header.startswith("Bearer ") and hmac.compare_digest(
-            auth_header[7:], expected
-        ):
+        if auth_header.startswith("Bearer ") and _token_matches(auth_header[7:], expected):
             return await call_next(request)
 
         return JSONResponse({"detail": "Unauthorized"}, status_code=401)
 
 
 def create_mcp_asgi_app():
-    mcp_http = mcp.http_app(path="/mcp")
+    # Stateless: any container can serve any request, so scaling does not lose sessions
+    mcp_http = mcp.http_app(path="/mcp", stateless_http=True)
     mcp_http.add_middleware(_MCPPathTokenMiddleware)
     return mcp_http
 
@@ -1008,7 +1023,9 @@ def create_mcp_asgi_app():
     image=image,
     secrets=[modal.Secret.from_name("modal-endpoint-auth")],
     scaledown_window=120,
+    timeout=WEB_TIMEOUT_SECONDS,
 )
+@modal.concurrent(max_inputs=20)
 @modal.asgi_app()
 def mcp_web():
     """Native Modal ASGI gateway exposing FastMCP at /mcp/<MCP_PATH_TOKEN>."""
