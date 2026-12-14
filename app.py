@@ -1,5 +1,5 @@
 """
-GPUAlchemy - Image Generation (FLUX.2-klein-4B) + Google Drive Smart Crop Processing
+GPUAlchemy - Image Generation (FLUX.2-klein-4B) + Google Drive Smart Crop + Native Modal MCP Gateway
 """
 
 import hmac
@@ -14,9 +14,13 @@ import uuid
 from pathlib import Path
 
 import modal
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.responses import JSONResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastmcp import FastMCP
+from fastmcp.server.middleware.rate_limiting import RateLimitingMiddleware
+from fastmcp.utilities.types import Image as MCPImage
+from starlette.middleware.base import BaseHTTPMiddleware
 
 app = modal.App("GPUAlchemy")
 logger = logging.getLogger(__name__)
@@ -100,7 +104,7 @@ def _validate_prompt(prompt: str) -> None:
         raise ValueError(f"prompt must be at most {MAX_PROMPT_LENGTH} characters")
 
 
-# Base image with ML + Drive + OpenCV + YOLO deps
+# Base image with ML + Drive + OpenCV + YOLO + FastMCP deps
 # git is required because we install diffusers from GitHub (Flux2KleinPipeline)
 image = (
     modal.Image.debian_slim(python_version="3.11")
@@ -117,6 +121,7 @@ image = (
         "opencv-python-headless",
         "ultralytics",
         "fastapi[standard]",
+        "fastmcp>=2.13.0",
         "python-multipart",
         "google-api-python-client",
         "google-auth",
@@ -692,7 +697,7 @@ def process_drive_images(
 
 
 # -----------------------------
-# Web endpoints
+# 3. Direct REST Web Endpoints
 # -----------------------------
 @app.function(
     image=image,
@@ -847,15 +852,175 @@ def process_drive_status_endpoint(
     return {"status": "succeeded", "job_id": job_id, "result": result}
 
 
+# -----------------------------
+# 4. Native Modal FastMCP Server (Replaces Render)
+# -----------------------------
+mcp = FastMCP("GPUAlchemy")
+mcp.add_middleware(
+    RateLimitingMiddleware(
+        max_requests_per_second=1.0,
+        burst_capacity=5,
+        global_limit=True,
+    )
+)
+
+
+@mcp.tool()
+async def generate_image(
+    prompt: str,
+    width: int = 1024,
+    height: int = 1024,
+    num_inference_steps: int = 4,
+    guidance_scale: float = 1.0,
+    seed: int | None = None,
+) -> MCPImage | str:
+    """Generate an image using FLUX.2-klein-4B on Modal A10G GPU."""
+    try:
+        _validate_prompt(prompt)
+        _validate_dimensions(width, height, max_side=2048)
+        if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int)):
+            raise ValueError("seed must be an integer")
+        if isinstance(num_inference_steps, bool) or not isinstance(num_inference_steps, int):
+            raise TypeError("num_inference_steps must be an integer")
+        if not 1 <= num_inference_steps <= MAX_INFERENCE_STEPS:
+            raise ValueError(
+                f"num_inference_steps must be between 1 and {MAX_INFERENCE_STEPS}"
+            )
+        if isinstance(guidance_scale, bool) or not isinstance(guidance_scale, (int, float)):
+            raise TypeError("guidance_scale must be a number")
+        if not math.isfinite(float(guidance_scale)) or not 0.0 <= float(guidance_scale) <= MAX_GUIDANCE_SCALE:
+            raise ValueError(
+                f"guidance_scale must be between 0 and {MAX_GUIDANCE_SCALE}"
+            )
+    except (ValueError, TypeError) as exc:
+        return f"Error: {exc}"
+
+    try:
+        generator = ImageGenerator()
+        image_bytes = await generator.generate.remote.aio(
+            prompt=prompt,
+            width=width,
+            height=height,
+            num_inference_steps=num_inference_steps,
+            seed=seed,
+            guidance_scale=float(guidance_scale),
+        )
+        if not image_bytes or len(image_bytes) > MAX_GENERATED_IMAGE_BYTES:
+            return "Error: generated image output was empty or oversized."
+        return MCPImage(data=image_bytes, format="png")
+    except Exception as exc:
+        logger.exception("MCP generate_image failed")
+        return f"Error generating image: {exc}"
+
+
+@mcp.tool()
+async def start_drive_processing(
+    target_w: int = 1080,
+    target_h: int = 2340,
+    file_id: str | None = None,
+    force_reprocess: bool = False,
+) -> str:
+    """Queue an asynchronous Google Drive batch smart-crop job (YOLOv8n-pose on T4 GPU)."""
+    try:
+        _validate_dimensions(target_w, target_h, require_multiple=False)
+        if file_id is not None and (not isinstance(file_id, str) or not file_id.strip()):
+            raise ValueError("file_id must be a non-empty string when provided")
+        if not isinstance(force_reprocess, bool):
+            raise TypeError("force_reprocess must be a boolean")
+    except (ValueError, TypeError) as exc:
+        return f"Error: {exc}"
+
+    try:
+        call = await process_drive_images.spawn.aio(
+            target_w=target_w,
+            target_h=target_h,
+            file_id=file_id,
+            force_reprocess=force_reprocess,
+        )
+        return json.dumps({"status": "queued", "job_id": call.object_id}, indent=2)
+    except Exception as exc:
+        logger.exception("MCP start_drive_processing failed")
+        return f"Error starting Drive processing: {exc}"
+
+
+@mcp.tool()
+async def get_drive_processing_status(job_id: str) -> str:
+    """Check the status or result of a queued Google Drive batch processing job."""
+    if not isinstance(job_id, str) or not job_id.strip() or len(job_id) > 200:
+        return "Error: job_id is invalid"
+    try:
+        call = modal.FunctionCall.from_id(job_id.strip())
+        result = await call.get.aio(timeout=0)
+        return json.dumps(
+            {"status": "succeeded", "job_id": job_id.strip(), "result": result},
+            indent=2,
+        )
+    except TimeoutError:
+        return json.dumps({"status": "running", "job_id": job_id.strip()}, indent=2)
+    except Exception as exc:
+        logger.exception("MCP get_drive_processing_status failed for %s", job_id)
+        return f"Error checking job status: {exc}"
+
+
+class _MCPPathTokenMiddleware(BaseHTTPMiddleware):
+    """Authenticate MCP requests using MCP_PATH_TOKEN in URL path (/mcp/<token>) or Bearer header."""
+
+    async def dispatch(self, request: Request, call_next):
+        if request.url.path == "/health":
+            return JSONResponse(
+                {
+                    "status": "healthy",
+                    "service": "gpualchemy-mcp",
+                    "mcp_path_token_configured": bool(os.getenv("MCP_PATH_TOKEN")),
+                }
+            )
+
+        expected = os.getenv("MCP_PATH_TOKEN")
+        if not expected:
+            return JSONResponse(
+                {"detail": "MCP_PATH_TOKEN is not configured on Modal"},
+                status_code=503,
+            )
+
+        prefix = f"/mcp/{expected}"
+        if request.url.path == prefix or request.url.path.startswith(f"{prefix}/"):
+            suffix = request.url.path[len(prefix) :] or "/"
+            request.scope["path"] = f"/mcp{suffix}" if suffix != "/" else "/mcp"
+            request.scope["raw_path"] = request.scope["path"].encode("utf-8")
+            return await call_next(request)
+
+        auth_header = request.headers.get("authorization", "")
+        if auth_header.startswith("Bearer ") and hmac.compare_digest(
+            auth_header[7:], expected
+        ):
+            return await call_next(request)
+
+        return JSONResponse({"detail": "Unauthorized"}, status_code=401)
+
+
+def create_mcp_asgi_app():
+    mcp_http = mcp.http_app(path="/mcp")
+    mcp_http.add_middleware(_MCPPathTokenMiddleware)
+    return mcp_http
+
+
+@app.function(
+    image=image,
+    secrets=[modal.Secret.from_name("modal-endpoint-auth")],
+    scaledown_window=120,
+)
+@modal.asgi_app()
+def mcp_web():
+    """Native Modal ASGI gateway exposing FastMCP at /mcp/<MCP_PATH_TOKEN>."""
+    return create_mcp_asgi_app()
+
+
 @app.local_entrypoint()
 def main():
-    print("GPUAlchemy ready.")
+    print("GPUAlchemy ready (Native Modal MCP + Direct GPU Workers).")
     print("Deploy: modal deploy app.py")
     print("Secrets required:")
-    print("  - google-drive")
-    print("  - modal-endpoint-auth")
-    print("  - huggingface  (key: HF_TOKEN)  <-- required for FLUX.2-klein-4B image generation")
-    print("  Drive keys: GOOGLE_OAUTH_TOKEN_JSON, INPUT_FOLDER_ID, OUTPUT_FOLDER_ID")
-    print("  Endpoint key: MODAL_ENDPOINT_TOKEN")
-    print("  HF key: HF_TOKEN")
-    print("Model: black-forest-labs/FLUX.2-klein-4B (Apache 2.0)")
+    print("  - google-drive (GOOGLE_OAUTH_TOKEN_JSON, INPUT_FOLDER_ID, OUTPUT_FOLDER_ID)")
+    print("  - modal-endpoint-auth (MODAL_ENDPOINT_TOKEN, MCP_PATH_TOKEN)")
+    print("  - huggingface (HF_TOKEN)")
+    print("MCP URL: https://vijender935--gpualchemy-mcp-web.modal.run/mcp/<MCP_PATH_TOKEN>")
