@@ -35,7 +35,8 @@ def main() -> int:
     }
     headers = {"Authorization": f"Bearer {token}"}
     invalid_headers = {"Authorization": f"Bearer {secrets.token_urlsafe(24)}"}
-    with httpx.Client(timeout=180, follow_redirects=False) as client:
+    # Modal answers requests longer than 150s with a 303 redirect, so follow redirects
+    with httpx.Client(timeout=900, follow_redirects=True) as client:
         unauthorized = client.post(endpoints["image"], headers=invalid_headers, json={})
         print(f"wrong-token: {unauthorized.status_code} {unauthorized.text[:300]}")
         if unauthorized.status_code not in {401, 403}:
