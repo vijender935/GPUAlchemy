@@ -121,6 +121,9 @@ def test_generate_image_returns_mcp_image(monkeypatch):
     fake_instance = MagicMock()
     fake_instance.generate.remote.aio = AsyncMock(return_value=b"fake-png")
     monkeypatch.setattr(app, "ImageGenerator", lambda: fake_instance)
+    fake_save = MagicMock()
+    fake_save.spawn.aio = AsyncMock()
+    monkeypatch.setattr(app, "save_generated_image", fake_save)
 
     result = asyncio.run(
         _invoke_tool(
@@ -135,3 +138,4 @@ def test_generate_image_returns_mcp_image(monkeypatch):
     )
     assert result.__class__.__name__ == "Image"
     assert result.data == b"fake-png"
+    fake_save.spawn.aio.assert_awaited_once_with(b"fake-png")
