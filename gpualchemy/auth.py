@@ -1,5 +1,3 @@
-"""Token checks for the REST endpoints and the MCP gateway."""
-
 import hmac
 import os
 
@@ -13,7 +11,6 @@ endpoint_auth_dependency = Depends(endpoint_bearer)
 
 
 def token_matches(provided: str, expected: str) -> bool:
-    """Constant-time comparison that also tolerates non-ASCII input."""
     return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
 
 
@@ -35,7 +32,6 @@ def require_endpoint_auth(
 
 
 class MCPPathTokenMiddleware(BaseHTTPMiddleware):
-    """Authenticate MCP requests using MCP_PATH_TOKEN in URL path (/mcp/<token>) or Bearer header."""
 
     async def dispatch(self, request: Request, call_next):
         if request.url.path == "/health":

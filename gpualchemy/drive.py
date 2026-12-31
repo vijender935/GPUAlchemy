@@ -1,5 +1,3 @@
-"""Google Drive storage."""
-
 import json
 import os
 from pathlib import Path
@@ -8,7 +6,6 @@ from .config import MAX_DRIVE_FILES, OUTPUT_EXTENSIONS
 
 
 def get_drive_service():
-    """Build Google Drive service using OAuth user credentials or service account fallback."""
     from googleapiclient.discovery import build
 
     scopes = ["https://www.googleapis.com/auth/drive"]
@@ -34,7 +31,6 @@ def get_drive_service():
 
 
 def _shared_drive_params():
-    """Return Google Drive API parameters needed for My Drive and Shared Drives."""
     params = {"supportsAllDrives": True, "includeItemsFromAllDrives": True}
     drive_id = os.environ.get("DRIVE_ID")
     if drive_id:
@@ -43,9 +39,7 @@ def _shared_drive_params():
 
 
 def list_images(service, folder_id: str, file_id: str | None = None):
-    """List image files in a Drive folder, optionally selecting one file."""
     if file_id:
-        # files.list cannot query by id, so fetch the file and check it is in the input folder
         meta = (
             service.files()
             .get(
@@ -85,7 +79,6 @@ def list_images(service, folder_id: str, file_id: str | None = None):
 
 
 def list_output_names(service, folder_id: str) -> set[str]:
-    """Return existing output filenames so repeated runs can be skipped safely."""
     names: set[str] = set()
     page_token = None
     while True:
@@ -105,7 +98,6 @@ def list_output_names(service, folder_id: str) -> set[str]:
 
 
 def output_name(name: str, file_id: str, target_w: int, target_h: int) -> str:
-    """Build an output name that is unique per source file and target size."""
     suffix = Path(name).suffix
     if suffix.lower() in OUTPUT_EXTENSIONS:
         stem, ext = name[: -len(suffix)], suffix.lower()

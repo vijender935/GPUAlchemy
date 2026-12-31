@@ -12,7 +12,6 @@ from fastmcp.server.middleware.rate_limiting import (
 )
 from starlette.testclient import TestClient
 
-# tests/ is one level below the repo root (was two levels under mcp-server/)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import app
 
@@ -94,7 +93,6 @@ def test_async_drive_tool_rejects_invalid_input():
 def test_async_drive_tool_spawns_job(monkeypatch):
     fake_call = MagicMock()
     fake_call.object_id = "fc-test123"
-    # Do not touch process_drive_images.spawn — that hydrates Modal and fails in CI.
     fake_fn = MagicMock()
     fake_fn.spawn.aio = AsyncMock(return_value=fake_call)
     monkeypatch.setattr(app, "process_drive_images", fake_fn)

@@ -1,10 +1,3 @@
-"""
-GPUAlchemy - Image Generation (FLUX.2-klein-4B) + Google Drive Smart Crop + Native Modal MCP Gateway
-
-This file holds the Modal functions and the REST/MCP entry points.
-The logic lives in the gpualchemy/ package.
-"""
-
 import io
 import json
 import logging
@@ -50,7 +43,6 @@ from gpualchemy.validation import (
     validate_prompt as _validate_prompt,
 )
 
-# Kept importable from app for the tests
 __all__ = ["MAX_PROMPT_LENGTH", "_validate_dimensions", "_validate_prompt"]
 
 app = modal.App("GPUAlchemy")
@@ -71,7 +63,6 @@ def _log_request(request_id: str, operation: str, status_code: int, started_at: 
     )
 
 
-# Base image with ML + Drive + OpenCV + YOLO + FastMCP deps
 image = (
     modal.Image.debian_slim(python_version="3.11")
     .apt_install("libgl1", "libglib2.0-0")
@@ -100,9 +91,6 @@ image = (
 model_volume = modal.Volume.from_name("gpu-agent-models", create_if_missing=True)
 
 
-# -----------------------------
-# 1. Image Generation (FLUX.2 [klein] 4B)
-# -----------------------------
 @app.cls(
     image=image,
     gpu="A10G",
@@ -186,7 +174,6 @@ class ImageGenerator:
         return buf.getvalue()
 
 
-# Runs on CPU so the GPU is not held during the upload
 @app.function(
     image=image,
     timeout=5 * 60,
@@ -207,9 +194,6 @@ def save_generated_image(image_bytes: bytes) -> str | None:
     return file_id
 
 
-# -----------------------------
-# 2. Google Drive smart crop processor
-# -----------------------------
 @app.function(
     image=image,
     gpu="T4",
@@ -225,10 +209,6 @@ def process_drive_images(
     file_id: str | None = None,
     force_reprocess: bool = False,
 ):
-    """
-    Download images from Drive INPUT folder, smart-crop with YOLO Pose,
-    upload results to OUTPUT folder.
-    """
     import cv2
 
     input_folder_id = os.environ["INPUT_FOLDER_ID"]
@@ -329,7 +309,6 @@ def process_drive_images(
 
 
 def _job_missing_errors() -> tuple:
-    """Modal errors that mean the job id is unknown or its result has expired."""
     return (
         modal.exception.NotFoundError,
         modal.exception.InvalidError,
@@ -337,9 +316,6 @@ def _job_missing_errors() -> tuple:
     )
 
 
-# -----------------------------
-# 3. Direct REST Web Endpoints
-# -----------------------------
 @app.function(
     image=image,
     secrets=[modal.Secret.from_name("modal-endpoint-auth")],
@@ -482,9 +458,6 @@ def process_drive_status_endpoint(
     return {"status": "succeeded", "job_id": job_id, "result": result}
 
 
-# -----------------------------
-# 4. Native Modal FastMCP Server
-# -----------------------------
 mcp = FastMCP("GPUAlchemy")
 mcp.add_middleware(
     RateLimitingMiddleware(
@@ -582,7 +555,6 @@ async def get_drive_processing_status(job_id: str) -> str:
 
 
 def create_mcp_asgi_app():
-    # Stateless: any container can serve any request, so scaling does not lose sessions
     mcp_http = mcp.http_app(path="/mcp", stateless_http=True)
     mcp_http.add_middleware(MCPPathTokenMiddleware)
     return mcp_http
@@ -597,7 +569,6 @@ def create_mcp_asgi_app():
 @modal.concurrent(max_inputs=20)
 @modal.asgi_app()
 def mcp_web():
-    """Native Modal ASGI gateway exposing FastMCP at /mcp/<MCP_PATH_TOKEN>."""
     return create_mcp_asgi_app()
 
 

@@ -1,5 +1,3 @@
-"""YOLO pose based smart crop. Knows nothing about Drive."""
-
 import logging
 import os
 from pathlib import Path
@@ -36,7 +34,6 @@ def _get_pose_model():
 
 
 def smart_crop(img, target_w=1080, target_h=2340):
-    """Return (success, mode, cropped_bgr_image, message)."""
     import cv2
     import numpy as np
 
@@ -66,7 +63,6 @@ def smart_crop(img, target_w=1080, target_h=2340):
     if len(kpts) < 17:
         return False, None, None, "Insufficient keypoints"
 
-    # Only trust keypoints the model is reasonably confident about
     visible = confs > 0.5
     hip_ys = [kpts[i][1] for i in (11, 12) if visible[i]]
     shoulder_xs = [kpts[i][0] for i in (5, 6) if visible[i]]
