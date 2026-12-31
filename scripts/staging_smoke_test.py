@@ -1,14 +1,3 @@
-"""Manual staging smoke test for the deployed GPUAlchemy Modal endpoints.
-
-Usage:
-  MODAL_ENDPOINT_TOKEN=... \
-  IMAGE_ENDPOINT=https://... \
-  HEALTH_ENDPOINT=https://... \
-  python scripts/staging_smoke_test.py
-
-Drive submission is optional. Set ASYNC_PROCESS_ENDPOINT to exercise it.
-"""
-
 from __future__ import annotations
 
 import os
@@ -35,7 +24,6 @@ def main() -> int:
     }
     headers = {"Authorization": f"Bearer {token}"}
     invalid_headers = {"Authorization": f"Bearer {secrets.token_urlsafe(24)}"}
-    # Modal answers requests longer than 150s with a 303 redirect, so follow redirects
     with httpx.Client(timeout=900, follow_redirects=True) as client:
         unauthorized = client.post(endpoints["image"], headers=invalid_headers, json={})
         print(f"wrong-token: {unauthorized.status_code} {unauthorized.text[:300]}")

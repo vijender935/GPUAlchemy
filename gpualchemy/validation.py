@@ -1,5 +1,3 @@
-"""Input checks shared by the REST, MCP and worker layers."""
-
 import math
 
 from .config import (

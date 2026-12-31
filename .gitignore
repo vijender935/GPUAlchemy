@@ -1,11 +1,9 @@
-# Python
 __pycache__/
 *.py[cod]
 .pytest_cache/
 .ruff_cache/
 .venv/
 
-# Local secrets and credentials
 .env
 .env.*
 !.env.example
@@ -14,6 +12,5 @@ credentials.json
 *.pem
 *.key
 
-# Local review artifacts
 REVIEW.md
 *.patch
