@@ -45,6 +45,22 @@ def test_validate_dimensions_accepts_bounded_multiple():
     app._validate_dimensions(1024, 1024)
 
 
+def test_generation_accepts_tall_custom_sizes():
+    from gpualchemy.validation import validate_generation
+
+    validate_generation("a test", 1080, 2340, 9, 0.0, None)
+    validate_generation("a test", 944, 2048, 9, 0.0, 7)
+
+
+def test_generation_rejects_oversized_custom_sizes():
+    from gpualchemy.validation import validate_generation
+
+    with pytest.raises(ValueError):
+        validate_generation("a test", 4096, 4096, 9, 0.0, None)
+    with pytest.raises(ValueError):
+        validate_generation("a test", 1080, 4097, 9, 0.0, None)
+
+
 def test_validate_prompt_is_bounded():
     with pytest.raises(ValueError):
         app._validate_prompt("")
@@ -137,3 +153,31 @@ def test_generate_image_returns_mcp_image(monkeypatch):
     assert result.__class__.__name__ == "Image"
     assert result.data == b"fake-png"
     fake_save.spawn.aio.assert_awaited_once_with(b"fake-png")
+    fake_instance.generate.remote.aio.assert_awaited_once()
+    forwarded = fake_instance.generate.remote.aio.await_args.kwargs
+    assert forwarded["width"] == 1024
+    assert forwarded["height"] == 1024
+
+
+def test_generate_image_forwards_tall_custom_size(monkeypatch):
+    fake_instance = MagicMock()
+    fake_instance.generate.remote.aio = AsyncMock(return_value=b"fake-png")
+    monkeypatch.setattr(app, "ImageGenerator", lambda: fake_instance)
+    fake_save = MagicMock()
+    fake_save.spawn.aio = AsyncMock()
+    monkeypatch.setattr(app, "save_generated_image", fake_save)
+
+    result = asyncio.run(
+        _invoke_tool(
+            app.generate_image,
+            prompt="full body portrait",
+            width=1080,
+            height=2340,
+        )
+    )
+    assert result.__class__.__name__ == "Image"
+    forwarded = fake_instance.generate.remote.aio.await_args.kwargs
+    assert forwarded["width"] == 1080
+    assert forwarded["height"] == 2340
+    assert forwarded["num_inference_steps"] == 9
+    assert forwarded["guidance_scale"] == 0.0

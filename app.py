@@ -21,10 +21,15 @@ from gpualchemy.auth import (
     require_endpoint_auth,
 )
 from gpualchemy.config import (
+    DEFAULT_GUIDANCE_SCALE,
+    DEFAULT_IMAGE_HEIGHT,
+    DEFAULT_IMAGE_WIDTH,
+    DEFAULT_INFERENCE_STEPS,
     MAX_GENERATED_IMAGE_BYTES,
     MAX_IMAGE_BYTES,
     MAX_PROMPT_LENGTH,
     WEB_TIMEOUT_SECONDS,
+    Z_IMAGE_MODEL_ID,
 )
 from gpualchemy.crop import smart_crop
 from gpualchemy.drive import (
@@ -35,6 +40,7 @@ from gpualchemy.drive import (
     output_name,
     upload_file,
 )
+from gpualchemy.sizing import fit_exact_size, plan_generation_size
 from gpualchemy.validation import (
     validate_dimensions as _validate_dimensions,
     validate_drive_request,
@@ -69,10 +75,12 @@ image = (
     .pip_install(
         "torch",
         "torchvision",
-        "diffusers==0.42.1",
-        "transformers",
+        "diffusers==0.44.0",
+        "transformers>=4.51.0",
         "accelerate",
         "safetensors",
+        "sentencepiece",
+        "protobuf",
         "Pillow",
         "numpy",
         "opencv-python-headless",
@@ -85,6 +93,7 @@ image = (
         "google-auth-httplib2",
         "huggingface_hub",
     )
+    .env({"HF_HOME": "/models", "HUGGINGFACE_HUB_CACHE": "/models"})
     .add_local_python_source("gpualchemy")
 )
 
@@ -98,57 +107,57 @@ model_volume = modal.Volume.from_name("gpu-agent-models", create_if_missing=True
     scaledown_window=5 * 60,
     max_containers=2,
     volumes={"/models": model_volume},
-    memory=24576,
+    memory=32768,
     secrets=[modal.Secret.from_name("huggingface")],
 )
 class ImageGenerator:
     @modal.enter()
     def load_model(self):
         import torch
-        from diffusers import Flux2KleinPipeline
+        from diffusers import ZImagePipeline
 
         hf_token = os.getenv("HF_TOKEN") or os.getenv("HUGGING_FACE_HUB_TOKEN")
         if not hf_token:
-            logger.error(
-                "ImageGenerator: HF_TOKEN is missing. "
-                "Create a Modal secret named 'huggingface' with key HF_TOKEN."
-            )
-            raise RuntimeError(
-                "HF_TOKEN is required. Create a Modal secret named 'huggingface' "
-                "containing HF_TOKEN=<your_hugging_face_token>. "
-                "Model: https://huggingface.co/black-forest-labs/FLUX.2-klein-4B"
+            logger.warning(
+                "ImageGenerator: HF_TOKEN is unset. "
+                "Z-Image-Turbo is public, but a token avoids Hub rate limits."
             )
 
-        logger.info("ImageGenerator: starting FLUX.2 [klein] 4B model load on A10G...")
+        logger.info("ImageGenerator: starting Z-Image-Turbo model load on A10G...")
         try:
-            self.pipe = Flux2KleinPipeline.from_pretrained(
-                "black-forest-labs/FLUX.2-klein-4B",
-                torch_dtype=torch.bfloat16,
-                cache_dir="/models",
-                token=hf_token,
-            )
-
-            self.pipe.enable_model_cpu_offload()
-            self.pipe.enable_attention_slicing()
+            load_kwargs = {
+                "torch_dtype": torch.bfloat16,
+                "cache_dir": "/models",
+                "low_cpu_mem_usage": False,
+            }
+            if hf_token:
+                load_kwargs["token"] = hf_token
+            self.pipe = ZImagePipeline.from_pretrained(Z_IMAGE_MODEL_ID, **load_kwargs)
+            self.pipe.to("cuda")
             if hasattr(self.pipe, "enable_vae_slicing"):
                 self.pipe.enable_vae_slicing()
             if hasattr(self.pipe, "enable_vae_tiling"):
                 self.pipe.enable_vae_tiling()
 
-            logger.info("ImageGenerator: FLUX.2 [klein] 4B loaded successfully on A10G")
+            try:
+                model_volume.commit()
+            except Exception:
+                logger.exception("ImageGenerator: could not commit model volume")
+
+            logger.info("ImageGenerator: Z-Image-Turbo loaded successfully on A10G")
         except Exception as exc:
-            logger.exception("ImageGenerator: failed to load FLUX.2-klein-4B model")
+            logger.exception("ImageGenerator: failed to load Z-Image-Turbo model")
             raise RuntimeError(f"Failed to load image generation model: {exc}") from exc
 
     @modal.method()
     def generate(
         self,
         prompt: str,
-        width: int = 1024,
-        height: int = 1024,
-        num_inference_steps: int = 4,
+        width: int = DEFAULT_IMAGE_WIDTH,
+        height: int = DEFAULT_IMAGE_HEIGHT,
+        num_inference_steps: int = DEFAULT_INFERENCE_STEPS,
         seed: int | None = None,
-        guidance_scale: float = 1.0,
+        guidance_scale: float = DEFAULT_GUIDANCE_SCALE,
     ) -> bytes:
         import torch
 
@@ -160,14 +169,31 @@ class ImageGenerator:
         if seed is not None:
             generator = torch.Generator("cuda").manual_seed(seed)
 
+        gen_width, gen_height = plan_generation_size(width, height)
         generated = self.pipe(
             prompt=prompt,
-            width=width,
-            height=height,
+            width=gen_width,
+            height=gen_height,
             num_inference_steps=num_inference_steps,
             guidance_scale=float(guidance_scale),
             generator=generator,
         ).images[0]
+
+        if generated.size != (gen_width, gen_height):
+            logger.warning(
+                "ImageGenerator: pipeline returned %sx%s for requested generation size %sx%s",
+                generated.size[0],
+                generated.size[1],
+                gen_width,
+                gen_height,
+            )
+
+        generated = fit_exact_size(generated, width, height)
+        if generated.size != (width, height):
+            raise RuntimeError(
+                f"generated image size {generated.size[0]}x{generated.size[1]} "
+                f"does not match requested {width}x{height}"
+            )
 
         buf = io.BytesIO()
         generated.save(buf, format="PNG")
@@ -330,11 +356,11 @@ def generate_image_endpoint(
     request_id = _new_request_id()
     started_at = time.monotonic()
     prompt = item.get("prompt", "a beautiful landscape")
-    width = item.get("width", 1024)
-    height = item.get("height", 1024)
+    width = item.get("width", DEFAULT_IMAGE_WIDTH)
+    height = item.get("height", DEFAULT_IMAGE_HEIGHT)
     seed = item.get("seed")
-    num_inference_steps = item.get("num_inference_steps", 4)
-    guidance_scale = item.get("guidance_scale", 1.0)
+    num_inference_steps = item.get("num_inference_steps", DEFAULT_INFERENCE_STEPS)
+    guidance_scale = item.get("guidance_scale", DEFAULT_GUIDANCE_SCALE)
     try:
         validate_generation(prompt, width, height, num_inference_steps, guidance_scale, seed)
     except (ValueError, TypeError) as exc:
@@ -471,13 +497,13 @@ mcp.add_middleware(
 @mcp.tool()
 async def generate_image(
     prompt: str,
-    width: int = 1024,
-    height: int = 1024,
-    num_inference_steps: int = 4,
-    guidance_scale: float = 1.0,
+    width: int = DEFAULT_IMAGE_WIDTH,
+    height: int = DEFAULT_IMAGE_HEIGHT,
+    num_inference_steps: int = DEFAULT_INFERENCE_STEPS,
+    guidance_scale: float = DEFAULT_GUIDANCE_SCALE,
     seed: int | None = None,
 ) -> MCPImage | str:
-    """Generate an image using FLUX.2-klein-4B on Modal A10G GPU. Width/height: multiples of 16."""
+    """Generate a PNG with Z-Image-Turbo on Modal A10G GPU. Output matches width and height exactly."""
     try:
         validate_generation(prompt, width, height, num_inference_steps, guidance_scale, seed)
     except (ValueError, TypeError) as exc:
@@ -579,5 +605,5 @@ def main():
     print("Secrets required:")
     print("  - google-drive (GOOGLE_OAUTH_TOKEN_JSON, INPUT_FOLDER_ID, OUTPUT_FOLDER_ID)")
     print("  - modal-endpoint-auth (MODAL_ENDPOINT_TOKEN, MCP_PATH_TOKEN)")
-    print("  - huggingface (HF_TOKEN)")
+    print("  - huggingface (HF_TOKEN; optional for public Z-Image-Turbo, recommended)")
     print("MCP URL: https://vijender935--gpualchemy-mcp-web.modal.run/mcp/<MCP_PATH_TOKEN>")
